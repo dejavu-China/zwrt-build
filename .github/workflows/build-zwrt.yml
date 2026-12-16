@@ -1,0 +1,132 @@
+name: Build ZWRT Firmware
+
+on:
+  workflow_dispatch:
+  schedule:
+    # GitHub Actions cron 使用 UTC；UTC 19:00 = 北京时间次日 03:00
+    - cron: '0 19 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zwrt-daily-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: f7015tv3
+            device: zte_f7015tv3
+            config: configs/f7015tv3.config
+          - name: g7615av5
+            device: zte_g7615av5
+            config: configs/g7615av5.config
+    env:
+      # 按编译器内容哈希校验（避免 CI 每次重建 toolchain 时间戳变化导致 ccache 失效）
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+      # 两个机型各一份缓存，各 3G，留出 10 GB 仓库缓存总额余量
+      CCACHE_MAXSIZE: 3G
+
+    steps:
+      - name: Checkout config repo
+        uses: actions/checkout@v7
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler file flex gawk gettext \
+            gcc-multilib g++-multilib git gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool libyaml-dev lld llvm ninja-build p7zip p7zip-full patch \
+            pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time \
+            uglifyjs upx-ucl unzip wget xmlto xsltproc xxd zlib1g-dev zstd
+
+      - name: Clone fxfall/ZWRT (next)
+        id: zwrt
+        run: |
+          git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt
+          SHA=$(git -C zwrt rev-parse --short HEAD)
+          DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "tag=zwrt-${{ matrix.name }}-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+
+      # 必须在 clone 之后恢复缓存，否则非空 zwrt/ 目录会导致 git clone 失败
+      - name: Restore ccache & dl cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            zwrt/.ccache
+            zwrt/dl
+          key: zwrt-ccache-${{ matrix.name }}-${{ hashFiles(matrix.config) }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-ccache-${{ matrix.name }}-${{ hashFiles(matrix.config) }}-
+            zwrt-ccache-${{ matrix.name }}-
+
+      - name: Update & install feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Apply .config
+        env:
+          CONFIG_FILE: ${{ matrix.config }}
+        run: |
+          cp "${CONFIG_FILE}" zwrt/.config
+          printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> zwrt/.config
+          cd zwrt
+          make defconfig
+          for p in luci-app-fwupdate fwupdate luci-app-prism luci-app-flowproxy luci-app-zte-sqm; do
+            grep -q "^CONFIG_PACKAGE_${p}=y" .config || { echo "缺少软件包: ${p}"; grep -E "^#? ?CONFIG_PACKAGE_${p}" .config || true; exit 1; }
+          done
+          grep -E '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y$' .config | head -1
+
+      - name: Download sources
+        working-directory: zwrt
+        run: |
+          make download -j$(nproc)
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: Build firmware
+        working-directory: zwrt
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/zwrt/.ccache
+        run: |
+          ccache -z || true
+          make -j$(nproc) || make -j1 V=s
+          echo "===== ccache 命中率统计 ====="
+          ccache -s || true
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p release
+          find zwrt/bin/targets/zte/zx279133 -maxdepth 1 -type f -exec cp -v {} release/ \;
+          ls -lh release/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.zwrt.outputs.tag }}
+          name: "ZWRT ${{ matrix.name }} ${{ steps.zwrt.outputs.tag }}"
+          body: |
+            - 机型: `${{ matrix.device }}`
+            - 源码: `fxfall/ZWRT@next` (`${{ steps.zwrt.outputs.sha }}`)
+            - 配置: `${{ matrix.config }}`
+          files: release/*
