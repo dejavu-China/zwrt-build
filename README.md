@@ -2,7 +2,7 @@
 
 使用 GitHub Actions 云端编译 [fxfall/ZWRT](https://github.com/fxfall/ZWRT)（`next` 分支）固件，不占本地资源。
 
-- 每天 **北京时间 03:00**（UTC 19:00）自动编译一次
+- 每两天自动编译一次：**北京时间 03:00**（UTC 19:00，`cron: 0 19 */2 * *`）
 - 机型：`zte_f7015tv3`、`zte_g7615av5`（矩阵并行）
 - 插件：`luci-app-fwupdate` / `fwupdate`、`luci-app-prism`、`luci-app-flowproxy`、`luci-app-zte-sqm`，含 initramfs 镜像
 - 产物发布到本仓库 Releases：`zwrt-<机型>-<北京时间日期>-<源码 sha>`

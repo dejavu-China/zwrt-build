@@ -3,8 +3,8 @@ name: Build ZWRT Firmware
 on:
   workflow_dispatch:
   schedule:
-    # GitHub Actions cron 使用 UTC；UTC 19:00 = 北京时间次日 03:00
-    - cron: '0 19 * * *'
+    # 每两天编译一次（UTC 日期奇数日的 19:00 = 北京时间次日 03:00）
+    - cron: '0 19 */2 * *'
 
 permissions:
   contents: write
