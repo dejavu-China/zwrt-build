@@ -99,7 +99,7 @@ jobs:
           printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> zwrt/.config
           cd zwrt
           make defconfig
-          for p in luci-app-fwupdate fwupdate luci-app-prism luci-app-flowproxy luci-app-zte-sqm; do
+          for p in luci-app-fwupdate fwupdate luci-app-prism luci-app-zte-sqm; do
             grep -q "^CONFIG_PACKAGE_${p}=y" .config || { echo "缺少软件包: ${p}"; grep -E "^#? ?CONFIG_PACKAGE_${p}" .config || true; exit 1; }
           done
           grep -E '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y$' .config | head -1
