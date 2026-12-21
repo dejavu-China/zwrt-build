@@ -3,15 +3,21 @@ name: Build ZWRT Firmware
 on:
   workflow_dispatch:
   schedule:
-    # 每两天编译一次（UTC 日期奇数日的 19:00 = 北京时间次日 03:00）
-    - cron: '0 19 */2 * *'
+    # 每天 UTC 19:00 = 北京时间次日 03:00
+    - cron: '0 19 * * *'
 
 permissions:
   contents: write
 
 concurrency:
-  group: zwrt-daily-${{ github.ref }}
+  group: zwrt-build-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  UPSTREAM: fxfall/ZWRT
+  UPSTREAM_BRANCH: next
+  # 与上游 scripts/getver.sh 里的 REBOOT 提交保持一致，用来算 revision 的提交数
+  REV_BASE: ee53a240ac902dc83209008a2671e7fdcf55957a
 
 jobs:
   build:
@@ -34,6 +40,7 @@ jobs:
       CCACHE_SLOPPINESS: file_macro,locale,time_macros
       # 两个机型各一份缓存，各 3G，留出 10 GB 仓库缓存总额余量
       CCACHE_MAXSIZE: 3G
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
       - name: Checkout config repo
@@ -58,20 +65,41 @@ jobs:
             qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time \
             uglifyjs upx-ucl unzip wget xmlto xsltproc xxd zlib1g-dev zstd
 
-      - name: Clone fxfall/ZWRT (next)
+      - name: Clone upstream and compute revision
         id: zwrt
         run: |
           for attempt in 1 2 3 4 5; do
-            if git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt; then break; fi
+            if git clone --depth=1 -b "${UPSTREAM_BRANCH}" "https://github.com/${UPSTREAM}.git" zwrt; then break; fi
             rm -rf zwrt
             echo "::warning::clone 第 ${attempt} 次失败，$((attempt * 30)) 秒后重试"
             sleep $((attempt * 30))
           done
           [ -d zwrt/.git ] || { echo "::error::clone 多次失败"; exit 1; }
+
           SHA=$(git -C zwrt rev-parse --short HEAD)
+
+          # 浅克隆里 git 对象不全，scripts/getver.sh 会退化成 r0-<sha>；
+          # 这里用 GitHub compare 接口取真实提交数，拼成上游同款 revision。
+          COUNT=""
+          for attempt in 1 2 3; do
+            COUNT=$(gh api "repos/${UPSTREAM}/compare/${REV_BASE}...${UPSTREAM_BRANCH}" --jq '.ahead_by' 2>/dev/null || true)
+            [ -n "${COUNT}" ] && break
+            sleep $((attempt * 10))
+          done
+          [ -n "${COUNT}" ] || { echo "::error::无法获取上游提交数"; exit 1; }
+
+          REV="r${COUNT}-${SHA}"
+          # getver.sh 优先读取仓库根目录的 version 文件
+          echo "${REV}" > zwrt/version
+
           DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
-          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
-          echo "tag=zwrt-${{ matrix.name }}-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+          {
+            echo "sha=${SHA}"
+            echo "rev=${REV}"
+            echo "date=${DATE}"
+            echo "tag=zwrt-${{ matrix.name }}-${DATE}-${SHA}"
+          } >> "$GITHUB_OUTPUT"
+          echo "revision=${REV} tag=zwrt-${{ matrix.name }}-${DATE}-${SHA}"
 
       # 必须在 clone 之后恢复缓存，否则非空 zwrt/ 目录会导致 git clone 失败
       - name: Restore ccache & dl cache
@@ -91,14 +119,21 @@ jobs:
           ./scripts/feeds update -a || ./scripts/feeds update -a
           ./scripts/feeds install -a
 
+      - name: Point fwupdate at this repo
+        run: |
+          cfg=zwrt/package/utils/fwupdate/files/fwupdate.config
+          sed -i "s|^\(\s*option repo \).*|\1'${{ github.repository }}'|" "$cfg"
+          grep -n "option repo" "$cfg"
+
       - name: Apply .config
         env:
           CONFIG_FILE: ${{ matrix.config }}
+          REV: ${{ steps.zwrt.outputs.rev }}
         run: |
           cp "${CONFIG_FILE}" zwrt/.config
           printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> zwrt/.config
           cd zwrt
-          make defconfig
+          make REVISION="${REV}" defconfig
           for p in luci-app-fwupdate fwupdate luci-app-prism luci-app-zte-sqm; do
             grep -q "^CONFIG_PACKAGE_${p}=y" .config || { echo "缺少软件包: ${p}"; grep -E "^#? ?CONFIG_PACKAGE_${p}" .config || true; exit 1; }
           done
@@ -114,16 +149,30 @@ jobs:
         working-directory: zwrt
         env:
           CCACHE_DIR: ${{ github.workspace }}/zwrt/.ccache
+          REV: ${{ steps.zwrt.outputs.rev }}
         run: |
           ccache -z || true
-          make -j$(nproc) || make -j1 V=s
+          make -j$(nproc) REVISION="${REV}" || make -j1 V=s REVISION="${REV}"
           echo "===== ccache 命中率统计 ====="
           ccache -s || true
+          echo "===== 固件版本 ====="
+          cat bin/targets/zte/zx279133/version.buildinfo
 
       - name: Collect artifacts
+        env:
+          REV: ${{ steps.zwrt.outputs.rev }}
+          DEVICE: ${{ matrix.device }}
         run: |
           mkdir -p release
-          find zwrt/bin/targets/zte/zx279133 -maxdepth 1 -type f -exec cp -v {} release/ \;
+          src=zwrt/bin/targets/zte/zx279133
+          find "$src" -maxdepth 1 -type f -exec cp -v {} release/ \;
+
+          # fwupdate 只认 "<任意>-r<提交数>-<sha>.bin" 这种文件名，
+          # 额外放一份带 revision 的副本用于在线升级（原文件名保持不变，sha256sums 仍然有效）。
+          sysup="$src/immortalwrt-zte-zx279133-${DEVICE}-squashfs-sysupgrade.bin"
+          [ -f "$sysup" ] || sysup=$(ls "$src"/*"${DEVICE}"*-squashfs-sysupgrade.bin | head -1)
+          cp -v "$sysup" "release/zwrt-${DEVICE}-${REV}.bin"
+          echo "OTA 镜像: zwrt-${DEVICE}-${REV}.bin"
           ls -lh release/
 
       - name: Publish GitHub Release
@@ -133,6 +182,28 @@ jobs:
           name: "ZWRT ${{ matrix.name }} ${{ steps.zwrt.outputs.tag }}"
           body: |
             - 机型: `${{ matrix.device }}`
-            - 源码: `fxfall/ZWRT@next` (`${{ steps.zwrt.outputs.sha }}`)
+            - revision: `${{ steps.zwrt.outputs.rev }}`（`DISTRIB_REVISION`，用于 luci-app-fwupdate 在线升级）
+            - 源码: `${{ env.UPSTREAM }}@${{ env.UPSTREAM_BRANCH }}` (`${{ steps.zwrt.outputs.sha }}`)
             - 配置: `${{ matrix.config }}`
+            - 刷机用 `*-squashfs-sysupgrade.bin` / `*-initramfs.itb`，`zwrt-${{ matrix.device }}-<revision>.bin` 是给在线升级用的同一镜像副本
           files: release/*
+
+      - name: Prune old releases (keep 3 newest per device)
+        env:
+          PREFIX: zwrt-${{ matrix.name }}-
+          KEEP: 3
+        run: |
+          all=$(gh api --paginate "repos/${{ github.repository }}/releases?per_page=100" \
+            --jq ".[] | select(.tag_name | startswith(\"${PREFIX}\")) | \"\(.id)\t\(.tag_name)\"")
+          if [ -z "$all" ]; then
+            echo "没有 ${PREFIX} 的 release"
+            exit 0
+          fi
+          echo "现有 ${PREFIX} release（新→旧）："
+          printf '%s\n' "$all" | sort -rn | cut -f2
+          printf '%s\n' "$all" | sort -rn | tail -n +$((KEEP + 1)) | cut -f2 | while read -r tag; do
+            [ -z "$tag" ] && continue
+            echo "删除旧固件: ${tag}"
+            gh release delete "$tag" --repo "${{ github.repository }}" --cleanup-tag --yes
+          done
+          echo "清理后剩余 $(printf '%s\n' "$all" | sort -rn | head -n "$KEEP" | wc -l) 个 ${PREFIX} release"
