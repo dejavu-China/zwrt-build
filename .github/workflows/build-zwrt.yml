@@ -169,11 +169,30 @@ jobs:
           ./scripts/feeds update -a || ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Point fwupdate at this repo
+      - name: Point fwupdate at this repo and filter by device
+        env:
+          DEVICE: ${{ matrix.device }}
         run: |
           cfg=zwrt/package/utils/fwupdate/files/fwupdate.config
           sed -i "s|^\(\s*option repo \).*|\1'${{ github.repository }}'|" "$cfg"
           grep -n "option repo" "$cfg"
+
+          # fwupdate 的 release_image() 只看文件名里的 revision，不看机型，
+          # 而一个 Release 里同时放了两个机型的镜像，所以按机型加一层过滤，
+          # 否则 7015 会拿到 7615 的镜像。上游改动导致匹配不上时直接失败，避免静默回到错的行为。
+          uc=zwrt/package/utils/fwupdate/files/fwupdate.uc
+          python3 - "$uc" "$DEVICE" <<'PY'
+          import sys
+          path, dev = sys.argv[1], sys.argv[2]
+          src = open(path, encoding='utf-8').read()
+          old = r'let m = match(a.name, /-(r[0-9]+(\+[0-9]+)?-[0-9a-f]+)\.bin$/);'
+          new = 'let m = match(a.name, /' + dev + r'-(r[0-9]+(\+[0-9]+)?-[0-9a-f]+)\.bin$/);'
+          if old not in src:
+              sys.exit('fwupdate.uc 里找不到选择镜像的正则，上游可能改过，检查后再跑')
+          open(path, 'w', encoding='utf-8').write(src.replace(old, new))
+          print('已加入设备过滤:', new)
+          PY
+          grep -n 'let m = match(a.name' "$uc"
 
       - name: Apply .config
         env:
@@ -225,22 +244,95 @@ jobs:
           echo "OTA 镜像: zwrt-${DEVICE}-${REV}.bin"
           ls -lh release/
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
         with:
-          tag_name: ${{ steps.zwrt.outputs.tag }}
-          name: "ZWRT ${{ matrix.name }} ${{ steps.zwrt.outputs.tag }}"
-          body: |
-            - 机型: `${{ matrix.device }}`
-            - revision: `${{ steps.zwrt.outputs.rev }}`（`DISTRIB_REVISION`，用于 luci-app-fwupdate 在线升级）
-            - 源码: `${{ env.UPSTREAM }}@${{ env.UPSTREAM_BRANCH }}` (`${{ steps.zwrt.outputs.sha }}`)
-            - 配置: `${{ matrix.config }}`
-            - 刷机用 `*-squashfs-sysupgrade.bin` / `*-initramfs.itb`，`zwrt-${{ matrix.device }}-<revision>.bin` 是给在线升级用的同一镜像副本
-          files: release/*
+          name: fw-${{ matrix.device }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 3
 
-      - name: Prune old releases (keep 3 newest per device)
+  publish:
+    name: Publish merged release
+    needs: build
+    if: always() && needs.build.result != 'cancelled' && needs.build.result != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: art
+          pattern: fw-*
+
+      # 两个机型合到一个 Release：fwupdate 查的是 releases/latest，
+      # 拆成两个 Release 时「最新」只会是其中一个机型，另一个机型就永远看不到自己的更新。
+      - name: Assemble release files
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p rel
+          found=0
+          for dir in art/fw-*; do
+            dev=${dir#art/fw-}
+            echo "== ${dev} =="
+            for f in "$dir"/*; do
+              base=$(basename "$f")
+              case "$base" in
+                *-squashfs-sysupgrade.bin|*-initramfs.itb|*.manifest) cp -f "$f" "rel/${base}" ;;
+                "zwrt-${dev}-r"*.bin)                                 cp -f "$f" "rel/${base}" ;;
+                *)                                                    cp -f "$f" "rel/${dev}-${base}" ;;
+              esac
+            done
+            found=$((found + 1))
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "::error::没有任何构建产物"
+            exit 1
+          fi
+          ls -lh rel/
+
+      - name: Determine revision and tag
+        id: meta
+        run: |
+          ver=$(cat rel/*-version.buildinfo | head -1)
+          sha=${ver##*-}
+          date=$(TZ=Asia/Shanghai date +%Y%m%d)
+          echo "rev=${ver}" >> "$GITHUB_OUTPUT"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "tag=zwrt-${date}-${sha}" >> "$GITHUB_OUTPUT"
+          echo "revision=${ver} tag=zwrt-${date}-${sha}"
+
+      - name: Create release
         env:
-          PREFIX: zwrt-${{ matrix.name }}-
+          REV: ${{ steps.meta.outputs.rev }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          {
+            echo "固件版本（\`DISTRIB_REVISION\`）：\`${REV}\`"
+            echo
+            echo "| 机型 | 在线升级镜像 | 刷机镜像 |"
+            echo "| --- | --- | --- |"
+            for d in zte_f7015tv3 zte_g7615av5; do
+              ota=$(ls rel/zwrt-${d}-r*.bin 2>/dev/null | head -1 || true)
+              [ -z "$ota" ] && continue
+              sysup=$(ls rel/*${d}*-squashfs-sysupgrade.bin 2>/dev/null | head -1 || true)
+              echo "| \`${d}\` | \`$(basename "${ota}")\` | \`$(basename "${sysup:-无}")\` |"
+            done
+            echo
+            echo "源码：\`${UPSTREAM}@${UPSTREAM_BRANCH}\`"
+            echo
+            echo "fwupdate 会在这个 Release 里按机型挑 \`zwrt-<机型>-r<提交数>-<sha>.bin\`，SHA-256 用 GitHub 的 asset digest 校验。"
+          } > notes.md
+          cat notes.md
+          gh release create "${TAG}" rel/* --repo "${{ github.repository }}" \
+            --title "ZWRT ${REV}" --notes-file notes.md
+
+      - name: Prune old releases (keep 3)
+        env:
+          PREFIX: zwrt-
           KEEP: 3
         run: |
           all=$(gh api --paginate "repos/${{ github.repository }}/releases?per_page=100" \
@@ -256,4 +348,4 @@ jobs:
             echo "删除旧固件: ${tag}"
             gh release delete "$tag" --repo "${{ github.repository }}" --cleanup-tag --yes
           done
-          echo "清理后剩余 $(printf '%s\n' "$all" | sort -rn | head -n "$KEEP" | wc -l) 个 ${PREFIX} release"
+          echo "清理后剩余 $(printf '%s\n' "$all" | sort -rn | head -n "$KEEP" | wc -l) 个 release"
