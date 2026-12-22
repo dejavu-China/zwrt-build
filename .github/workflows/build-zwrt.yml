@@ -327,8 +327,24 @@ jobs:
             echo "fwupdate 会在这个 Release 里按机型挑 \`zwrt-<机型>-r<提交数>-<sha>.bin\`，SHA-256 用 GitHub 的 asset digest 校验。"
           } > notes.md
           cat notes.md
-          gh release create "${TAG}" rel/* --repo "${{ github.repository }}" \
+
+          # 先建 Release：只放非 OTA 文件
+          mapfile -t base < <(find rel -maxdepth 1 -type f ! -name 'zwrt-zte_*.bin' | sort)
+          gh release create "${TAG}" "${base[@]}" --repo "${{ github.repository }}" \
             --title "ZWRT ${REV}" --notes-file notes.md
+
+          # 旧固件里的 fwupdate 没有机型过滤，只会取"第一个"匹配的镜像。
+          # 逐个上传并固定顺序（f7015tv3 先），让还没升级过的 7015 也能正确 OTA；
+          # 已带过滤的新固件不受顺序影响。
+          for d in zte_f7015tv3 zte_g7615av5; do
+            f=$(ls rel/zwrt-${d}-r*.bin 2>/dev/null | head -1 || true)
+            [ -z "$f" ] && continue
+            echo "上传 OTA 镜像: $f"
+            gh release upload "${TAG}" "$f" --repo "${{ github.repository }}"
+            sleep 2
+          done
+          gh api "repos/${{ github.repository }}/releases/tags/${TAG}" \
+            --jq '.assets|sort_by(.id)|map(select(.name|test("r[0-9]+-")))|.[]|"\(.id)  \(.name)  \(.size)"'
 
       - name: Prune old releases (keep 3)
         env:
