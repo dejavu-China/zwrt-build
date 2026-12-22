@@ -3,8 +3,15 @@ name: Build ZWRT Firmware
 on:
   workflow_dispatch:
   schedule:
-    # 每天 UTC 19:00 = 北京时间次日 03:00
+    # GitHub 的 schedule 投递并不可靠：实测会延迟 3~4 小时，负载高时整次丢弃
+    # （2026-12-21 的 19:00 UTC 那次就没触发）。所以每天排 3 个时段，
+    # 由 gate 任务判断"北京时间当天是否已经成功构建过"，已构建则直接跳过：
+    #   19:00 UTC = 北京次日 03:00（主）
+    #   21:30 UTC = 北京次日 05:30（补跑 1）
+    #   01:00 UTC = 北京当日 09:00（补跑 2）
     - cron: '0 19 * * *'
+    - cron: '30 21 * * *'
+    - cron: '0 1 * * *'
 
 permissions:
   contents: write
@@ -20,8 +27,51 @@ env:
   REV_BASE: ee53a240ac902dc83209008a2671e7fdcf55957a
 
 jobs:
+  gate:
+    name: Decide build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      need: ${{ steps.check.outputs.need }}
+    steps:
+      - name: Check whether today's build already succeeded
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "手动触发，直接构建"
+            echo "need=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 注意不能用 date -u -d 'today 00:00'：-u 会把输入也按 UTC 解析，TZ 失效
+          since=$(TZ=Asia/Shanghai date -d 'today 00:00' +%s)
+          since=$(date -u -d "@${since}" +%Y-%m-%dT%H:%M:%SZ)
+
+          # 当天已成功、或正在跑（含排队）都算"今天已覆盖"，避免补跑时段重复编译。
+          # 必须排除本次自己的 run（此刻它正 in_progress，会把自己算进去）。
+          covered=$(gh api "repos/${{ github.repository }}/actions/runs?per_page=100" \
+            --jq "[.workflow_runs[]
+                   | select(.id != ${{ github.run_id }})
+                   | select(.created_at >= \"${since}\")
+                   | select((.conclusion == \"success\")
+                            or (.status == \"in_progress\")
+                            or (.status == \"queued\")
+                            or (.status == \"waiting\"))] | length")
+          echo "北京时间今天 00:00 = ${since}Z；此后已覆盖构建 ${covered} 次"
+          if [ "${covered}" -gt 0 ]; then
+            echo "今天已有构建（成功或进行中），本次跳过"
+            echo "need=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "今天还没有构建，开始编译"
+            echo "need=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: ${{ matrix.name }}
+    needs: gate
+    if: needs.gate.outputs.need == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     strategy:
