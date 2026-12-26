@@ -169,30 +169,20 @@ jobs:
           ./scripts/feeds update -a || ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Point fwupdate at this repo and filter by device
-        env:
-          DEVICE: ${{ matrix.device }}
+      - name: Point fwupdate at this repo
         run: |
           cfg=zwrt/package/utils/fwupdate/files/fwupdate.config
           sed -i "s|^\(\s*option repo \).*|\1'${{ github.repository }}'|" "$cfg"
           grep -n "option repo" "$cfg"
 
-          # fwupdate 的 release_image() 只看文件名里的 revision，不看机型，
-          # 而一个 Release 里同时放了两个机型的镜像，所以按机型加一层过滤，
-          # 否则 7015 会拿到 7615 的镜像。上游改动导致匹配不上时直接失败，避免静默回到错的行为。
+          # 2026-12-26：上游 fwupdate.uc 已内置机型过滤（release_image 用 model_matches
+          # 按 /tmp/sysinfo/board_name、model 匹配），原先手工改写正则的补丁删掉；
+          # 这里确认上游确实还有过滤，免得某次上游改动让两个机型互换镜像。
           uc=zwrt/package/utils/fwupdate/files/fwupdate.uc
-          python3 - "$uc" "$DEVICE" <<'PY'
-          import sys
-          path, dev = sys.argv[1], sys.argv[2]
-          src = open(path, encoding='utf-8').read()
-          old = r'let m = match(a.name, /-(r[0-9]+(\+[0-9]+)?-[0-9a-f]+)\.bin$/);'
-          new = 'let m = match(a.name, /' + dev + r'-(r[0-9]+(\+[0-9]+)?-[0-9a-f]+)\.bin$/);'
-          if old not in src:
-              sys.exit('fwupdate.uc 里找不到选择镜像的正则，上游可能改过，检查后再跑')
-          open(path, 'w', encoding='utf-8').write(src.replace(old, new))
-          print('已加入设备过滤:', new)
-          PY
-          grep -n 'let m = match(a.name' "$uc"
+          grep -qF 'model_matches(name, dev.keys' "$uc" || {
+            echo "fwupdate.uc 里找不到按机型过滤，上游可能改过，检查后再跑"; exit 1;
+          }
+          grep -nF 'model_matches(name, dev.keys' "$uc"
 
       - name: Apply .config
         env:
@@ -267,8 +257,8 @@ jobs:
           path: art
           pattern: fw-*
 
-      # 两个机型合到一个 Release：fwupdate 查的是 releases/latest，
-      # 拆成两个 Release 时「最新」只会是其中一个机型，另一个机型就永远看不到自己的更新。
+      # 两个机型合到一个 Release：新版 fwupdate 遍历最近 100 个 Release、按机型挑最大 revision，
+      # 合并发布仍然保持两个机型同批产物一致、Release 列表干净。
       - name: Assemble release files
         run: |
           set -euo pipefail
@@ -324,7 +314,7 @@ jobs:
             echo
             echo "源码：\`${UPSTREAM}@${UPSTREAM_BRANCH}\`"
             echo
-            echo "fwupdate 会在这个 Release 里按机型挑 \`zwrt-<机型>-r<提交数>-<sha>.bin\`，SHA-256 用 GitHub 的 asset digest 校验。"
+            echo "fwupdate 会遍历最近 Release，按机型挑 \`zwrt-<机型>-r<提交数>-<sha>.bin\`（选 revision 最大者），SHA-256 用 GitHub 的 asset digest 校验。"
           } > notes.md
           cat notes.md
 
