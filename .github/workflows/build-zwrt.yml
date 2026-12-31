@@ -22,7 +22,9 @@ concurrency:
 
 env:
   UPSTREAM: fxfall/ZWRT
-  UPSTREAM_BRANCH: next
+  # 上游 2026-12-31 把 next 分支改成 master（历史被改写，r39273 → r39306 重新计数）；
+  # 这里只作首选，clone 步骤若发现分支不存在会自动改用仓库默认分支，避免上游再改名时整轮构建挂掉。
+  UPSTREAM_BRANCH: master
   # 与上游 scripts/getver.sh 里的 REBOOT 提交保持一致，用来算 revision 的提交数
   REV_BASE: ee53a240ac902dc83209008a2671e7fdcf55957a
 
@@ -118,8 +120,15 @@ jobs:
       - name: Clone upstream and compute revision
         id: zwrt
         run: |
+          BRANCH="${UPSTREAM_BRANCH}"
+          if ! git ls-remote --exit-code --heads "https://github.com/${UPSTREAM}.git" "${BRANCH}" >/dev/null 2>&1; then
+            BRANCH=$(gh api "repos/${UPSTREAM}" --jq '.default_branch')
+            echo "::warning::上游没有 ${UPSTREAM_BRANCH} 分支，改用默认分支 ${BRANCH}"
+          fi
+          echo "UPSTREAM_BRANCH=${BRANCH}" >> "$GITHUB_ENV"
+
           for attempt in 1 2 3 4 5; do
-            if git clone --depth=1 -b "${UPSTREAM_BRANCH}" "https://github.com/${UPSTREAM}.git" zwrt; then break; fi
+            if git clone --depth=1 -b "${BRANCH}" "https://github.com/${UPSTREAM}.git" zwrt; then break; fi
             rm -rf zwrt
             echo "::warning::clone 第 ${attempt} 次失败，$((attempt * 30)) 秒后重试"
             sleep $((attempt * 30))
@@ -128,11 +137,17 @@ jobs:
 
           SHA=$(git -C zwrt rev-parse --short HEAD)
 
+          # 上游 getver.sh 的 REBOOT 必须与 REV_BASE 一致，否则 revision 计数口径会错
+          up_reboot=$(sed -n 's/^REBOOT=//p' zwrt/scripts/getver.sh | head -1 | tr -d '"')
+          if [ "${up_reboot}" != "${REV_BASE}" ]; then
+            echo "::warning::上游 getver.sh REBOOT=${up_reboot} 与 REV_BASE 不一致，检查 revision 口径"
+          fi
+
           # 浅克隆里 git 对象不全，scripts/getver.sh 会退化成 r0-<sha>；
           # 这里用 GitHub compare 接口取真实提交数，拼成上游同款 revision。
           COUNT=""
           for attempt in 1 2 3; do
-            COUNT=$(gh api "repos/${UPSTREAM}/compare/${REV_BASE}...${UPSTREAM_BRANCH}" --jq '.ahead_by' 2>/dev/null || true)
+            COUNT=$(gh api "repos/${UPSTREAM}/compare/${REV_BASE}...${BRANCH}" --jq '.ahead_by' 2>/dev/null || true)
             [ -n "${COUNT}" ] && break
             sleep $((attempt * 10))
           done
